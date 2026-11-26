@@ -31,7 +31,7 @@ function timestampMillis(value: unknown): number {
 }
 
 export function esBorradorVacioInactivo(data: Record<string, unknown>, now = Date.now()): boolean {
-  if (data.estado !== 'BORRADOR' || data.eliminando) return false
+  if (data.estado !== 'BORRADOR' || data.eliminando || data.revision || data.tieneHistorial) return false
   if (hasContent(data.datos, DATOS_INGRESO_VACIOS)) return false
   // Never delete a draft with files, pending uploads, signatures or admin notes.
   if (['documentos', 'pendingUploads', 'firmas', 'invites', 'notificaciones', 'pdfKey', 'notas'].some((key) => hasContent(data[key]))) return false

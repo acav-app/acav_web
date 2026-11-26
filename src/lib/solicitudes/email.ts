@@ -3,6 +3,7 @@ import 'server-only'
 import { Resend } from 'resend'
 
 import { emailAction, emailNotice, emailParagraph, emailSummary, renderSolicitudEmail, solicitudEmailText } from './email-template'
+import { rutaReportarIngreso } from './reportes'
 
 export { escapeHtml } from './email-template'
 
@@ -24,6 +25,41 @@ export function siteUrl() {
     throw new Error('Falta NEXT_PUBLIC_SITE_URL para generar enlaces seguros del trámite.')
   }
   return (configured || 'http://localhost:3000').replace(/\/$/, '')
+}
+
+export async function enviarEnlaceCorreccion(input: {
+  id: string; token: string; email: string; numero: string; tipo: 'correccion' | 'rectificacion'
+}) {
+  const accion = input.tipo === 'rectificacion' ? 'rectificación' : 'corrección'
+  const link = `${siteUrl()}/socios/asociate/correccion/${encodeURIComponent(input.id)}#${encodeURIComponent(input.token)}`
+  const intro = `ACAV habilitó una ${accion} para la solicitud ${input.numero}. Podés revisar los datos y adjuntos sin crear una cuenta.`
+  const security = 'El enlace es de un solo uso, vence en 10 días y no debe compartirse. Si necesitás abrir el trámite en otro navegador, pedile a ACAV un enlace nuevo.'
+  const { error } = await resend().emails.send({
+    from: fromEmail(), to: [input.email], subject: `Solicitud habilitada para ${accion} — ${input.numero}`,
+    html: renderSolicitudEmail({
+      title: `Continuá la ${accion}`, preheader: intro, eyebrow: 'SOLICITUD DE INGRESO',
+      siteUrl: siteUrl(), footerReason: 'Recibís este correo porque tu dirección está registrada en la solicitud.',
+      content: emailParagraph(intro) + emailNotice('Enlace privado · válido por 10 días', security) + emailAction('Abrir solicitud', link),
+    }),
+    text: solicitudEmailText([intro, security, `Abrir solicitud: ${link}`]),
+  })
+  if (error) throw new Error(error.message)
+}
+
+export async function enviarVerificacionReporteIngreso(input: { id: string; token: string; email: string; numero: string }) {
+  const link = `${siteUrl()}${rutaReportarIngreso(input.id)}#${encodeURIComponent(input.token)}`
+  const intro = `Recibimos un pedido para reportar un error en la solicitud ${input.numero}. Todavía no se cambió el trámite.`
+  const security = 'El enlace es de un solo uso, vence en 30 minutos y no debe compartirse. Si no pediste este acceso, podés ignorar el correo.'
+  const { error } = await resend().emails.send({
+    from: fromEmail(), to: [input.email], subject: `Verificá el aviso de error — ${input.numero}`,
+    html: renderSolicitudEmail({
+      title: 'Verificá tu correo', preheader: intro, eyebrow: 'SOLICITUD DE INGRESO', siteUrl: siteUrl(),
+      footerReason: 'Recibís este correo porque tu dirección está registrada en la solicitud.',
+      content: emailParagraph(intro) + emailNotice('Enlace privado · válido por 30 minutos', security) + emailAction('Continuar con el aviso', link),
+    }),
+    text: solicitudEmailText([intro, security, `Continuar con el aviso: ${link}`]),
+  })
+  if (error) throw new Error(error.message)
 }
 
 export async function enviarInvitacionAval(input: {
@@ -64,11 +100,13 @@ export async function enviarResumenSolicitante(input: {
   tipo: 'recibida' | 'avance'
   estado: string
   mensaje: string
+  solicitudId?: string
 }) {
   const recibida = input.tipo === 'recibida'
   const title = recibida ? 'Recibimos tu solicitud' : 'Tu solicitud tiene novedades'
   const intro = recibida ? 'Tu solicitud de ingreso fue registrada correctamente. Te acompañamos durante los próximos pasos del trámite.' : 'Te compartimos una actualización sobre tu solicitud de ingreso a ACAV.'
   const reference = `Conservá este correo como referencia. Para consultar por tu solicitud, indicá el número ${input.numero}.`
+  const reportLink = input.solicitudId ? `${siteUrl()}${rutaReportarIngreso(input.solicitudId)}` : undefined
   const { error } = await resend().emails.send({
     from: fromEmail(),
     to: [input.email],
@@ -80,9 +118,10 @@ export async function enviarResumenSolicitante(input: {
       content: emailParagraph(intro)
         + emailSummary([['Agencia', input.agencia], ['Número de solicitud', input.numero], ['Estado actual', input.estado]])
         + emailNotice('Próximos pasos', input.mensaje)
-        + emailParagraph(reference),
+        + emailParagraph(reference)
+        + (reportLink ? emailAction('Detecté un error', reportLink) : ''),
     }),
-    text: solicitudEmailText([title, intro, `Agencia: ${input.agencia}`, `Solicitud: ${input.numero}`, `Estado: ${input.estado}`, input.mensaje, reference]),
+    text: solicitudEmailText([title, intro, `Agencia: ${input.agencia}`, `Solicitud: ${input.numero}`, `Estado: ${input.estado}`, input.mensaje, reference, ...(reportLink ? [`Detecté un error: ${reportLink}`] : [])]),
   })
   if (error) throw new Error(error.message)
 }

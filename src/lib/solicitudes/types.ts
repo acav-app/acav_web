@@ -8,8 +8,41 @@ export const ESTADOS_INGRESO = [
   'COMPLETADO_APROBADO',
   'VENCIDO',
   'RECHAZADA',
+  'EN_CORRECCION',
+  'CORRECCION_VENCIDA',
+  'ARCHIVADA',
 ] as const
 export type EstadoIngreso = (typeof ESTADOS_INGRESO)[number]
+
+export interface RevisionIngreso {
+  tramiteId: string
+  anteriorId: string
+  origenId?: string
+  tipo: 'correccion' | 'rectificacion'
+  motivo: string
+  abiertaPor: string
+  abiertaEn: string
+}
+
+export interface VersionIngreso {
+  version?: number
+  revision?: RevisionIngreso
+  siguienteId?: string
+  tieneHistorial?: boolean
+  estadoAnterior?: EstadoIngreso
+  correoCorreccion?: 'enviada' | 'fallida'
+}
+
+export interface EntradaHistorialIngreso {
+  id: string
+  version: number
+  estado: EstadoIngreso
+  estadoAnterior?: EstadoIngreso
+  revision?: RevisionIngreso
+  pdfDisponible: boolean
+  canceladaPor?: string
+  canceladaEn?: string | null
+}
 
 export const DOCUMENTOS_INGRESO = [
   'titular1_dni_frente',
@@ -117,7 +150,7 @@ export interface FirmaGuardada {
   userAgent: string
 }
 
-export interface SolicitudIngreso {
+export interface SolicitudIngreso extends VersionIngreso {
   id: string
   numero: string
   estado: EstadoIngreso
@@ -126,6 +159,7 @@ export interface SolicitudIngreso {
   firmas: Partial<Record<'solicitante' | 'aval1' | 'aval2', FirmaGuardada>>
   pdfKey: string
   notas: string
+  reportes?: ReportesIngreso
   createdAt: string | null
   updatedAt: string | null
   expiresAt: string | null
@@ -138,13 +172,14 @@ export interface SolicitudIngreso {
 
 export type FirmaIngresoResumen = Pick<FirmaGuardada, 'nombre' | 'firmadaEn'>
 
-export interface SolicitudIngresoResumen {
+export interface SolicitudIngresoResumen extends VersionIngreso {
   id: string
   numero: string
   estado: EstadoIngreso
   datos: Pick<DatosIngreso, 'razonSocial' | 'categoria' | 'legajo' | 'email' | 'whatsapp'>
   firmas: Partial<Record<'solicitante' | 'aval1' | 'aval2', FirmaIngresoResumen>>
   notas: string
+  reportes?: ReportesIngreso
   createdAt: string | null
   updatedAt: string | null
   expiresAt: string | null
@@ -285,3 +320,4 @@ export const ETIQUETAS_DOCUMENTO: Record<DocumentoIngreso, string> = {
   informe_comercial: 'Informe comercial (Nosis o Veraz)',
   rnav: 'Registro Nacional de Agencias de Viajes',
 }
+import type { ReportesIngreso } from './reportes'

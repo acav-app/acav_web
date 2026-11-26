@@ -1,7 +1,8 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import Image from 'next/image'
+import Link from 'next/link'
 import {
   FiAlertCircle,
   FiCheck,
@@ -15,6 +16,7 @@ import {
   FiImage,
   FiLoader,
   FiMail,
+  FiEdit2,
   FiRefreshCw,
   FiSearch,
   FiShield,
@@ -22,6 +24,8 @@ import {
   FiX,
 } from 'react-icons/fi'
 import type { IconType } from 'react-icons'
+import { BANDEJA_INGRESO, type BandejaIngreso, type ConteosIngreso } from '@/lib/solicitudes/bandeja'
+import { esReportePrioritario, prioridadReportesIngreso, TIPOS_REPORTE_INGRESO, type OrigenReporteIngreso, type ReporteIngreso } from '@/lib/solicitudes/reportes'
 
 import {
   DOCUMENTOS_INGRESO,
@@ -30,6 +34,7 @@ import {
   nombreCompleto,
   type DocumentoGuardado,
   type DocumentoIngreso,
+  type EntradaHistorialIngreso,
   type FirmaGuardada,
   type FirmaIngresoResumen,
   type SolicitudIngreso,
@@ -43,6 +48,9 @@ const ESTADO_LABEL: Record<SolicitudIngreso['estado'], string> = {
   COMPLETADO_APROBADO: 'Completado',
   VENCIDO: 'Vencido',
   RECHAZADA: 'Rechazada',
+  EN_CORRECCION: 'En corrección',
+  CORRECCION_VENCIDA: 'Corrección vencida',
+  ARCHIVADA: 'Histórica',
 }
 
 const ESTADO_STYLE: Record<SolicitudIngreso['estado'], string> = {
@@ -52,10 +60,13 @@ const ESTADO_STYLE: Record<SolicitudIngreso['estado'], string> = {
   COMPLETADO_APROBADO: 'border-emerald-200 bg-emerald-50 text-emerald-700',
   VENCIDO: 'border-rose-200 bg-rose-50 text-rose-700',
   RECHAZADA: 'border-rose-200 bg-rose-50 text-rose-700',
+  EN_CORRECCION: 'border-violet-200 bg-violet-50 text-violet-700',
+  CORRECCION_VENCIDA: 'border-rose-200 bg-rose-50 text-rose-700',
+  ARCHIVADA: 'border-slate-200 bg-slate-50 text-slate-600',
 }
 
-type FiltroEstado = 'todas' | 'en-curso' | 'completadas' | 'revisar'
 type Preview = { itemId: string; slot: DocumentoIngreso; name: string; url: string; contentType: string; size: number }
+const editClass = 'inline-flex h-9 items-center gap-2 rounded-lg border border-primary-100 bg-primary-50 px-3 text-xs font-semibold text-primary-800 hover:bg-primary-100 disabled:opacity-50'
 
 function date(value: string | null) {
   if (!value) return '—'
@@ -86,10 +97,16 @@ async function requestDocumentUrl(id: string, slot: DocumentoIngreso, inline: bo
 export default function SolicitudesIngresoAdmin() {
   const [items, setItems] = useState<SolicitudIngresoResumen[]>([])
   const [details, setDetails] = useState<Record<string, SolicitudIngreso>>({})
+  const [history, setHistory] = useState<Record<string, EntradaHistorialIngreso[]>>({})
+  const [detailEpoch, setDetailEpoch] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [query, setQuery] = useState('')
-  const [filter, setFilter] = useState<FiltroEstado>('todas')
+  const [filter, setFilter] = useState<BandejaIngreso>('completadas')
+  const [loadedFilter, setLoadedFilter] = useState<BandejaIngreso>()
+  const [counts, setCounts] = useState<ConteosIngreso>({ completadas: 0, 'en-curso': 0, revisar: 0, borrador: 0 })
+  const [notice, setNotice] = useState('')
+  const requestNumber = useRef(0)
   const [busy, setBusy] = useState('')
   const [notes, setNotes] = useState<Record<string, string>>({})
   const [messages, setMessages] = useState<Record<string, string>>({})
@@ -98,40 +115,46 @@ export default function SolicitudesIngresoAdmin() {
   const [previewBusy, setPreviewBusy] = useState('')
 
   const load = useCallback(async (showLoading = true) => {
+    const requestId = ++requestNumber.current
     if (showLoading) setLoading(true)
     setError('')
     try {
-      const response = await fetch('/api/admin/solicitudes/ingreso', { cache: 'no-store' })
+      const response = await fetch(`/api/admin/solicitudes/ingreso?estado=${filter}`, { cache: 'no-store' })
+      if (requestNumber.current !== requestId) return
       if (response.status === 401) {
         setError('No tenés autorización para consultar estos expedientes. Verificá el acceso de tu cuenta administrativa.')
         return
       }
       const body = await response.json()
+      if (requestNumber.current !== requestId) return
       if (!response.ok) throw new Error(body.error ?? 'No se pudieron cargar las solicitudes.')
       const nextItems = body.items as SolicitudIngresoResumen[]
       setItems(nextItems)
+      setLoadedFilter(filter)
+      setCounts(body.counts as ConteosIngreso)
       setNotes((current) => ({
         ...Object.fromEntries(nextItems.map((item) => [item.id, item.notas ?? ''])),
         ...current,
       }))
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'No se pudieron cargar las solicitudes.')
+      if (requestNumber.current === requestId) setError(cause instanceof Error ? cause.message : 'No se pudieron cargar las solicitudes.')
     } finally {
-      if (showLoading) setLoading(false)
+      if (requestNumber.current === requestId) setLoading(false)
     }
-  }, [])
+  }, [filter])
 
   useEffect(() => { void load() }, [load])
 
-  async function loadDetail(id: string) {
-    if (details[id] || busy === `${id}:detail`) return
+  async function loadDetail(id: string, versionId?: string) {
+    if ((!versionId && details[id]) || busy) return
     setBusy(`${id}:detail`)
     setDetailErrors((current) => ({ ...current, [id]: '' }))
     try {
-      const response = await fetch(`/api/admin/solicitudes/ingreso/${id}`, { cache: 'no-store' })
+      const response = await fetch(`/api/admin/solicitudes/ingreso/${versionId ?? id}`, { cache: 'no-store' })
       const body = await response.json()
       if (!response.ok) throw new Error(body.error ?? 'No se pudieron cargar los detalles.')
       setDetails((current) => ({ ...current, [id]: body.item as SolicitudIngreso }))
+      setHistory((current) => ({ ...current, [id]: body.historial ?? [] }))
     } catch (cause) {
       setDetailErrors((current) => ({
         ...current,
@@ -143,22 +166,85 @@ export default function SolicitudesIngresoAdmin() {
   }
 
   const filtered = useMemo(() => {
+    if (loadedFilter !== filter) return []
     const term = query.trim().toLocaleLowerCase('es-AR')
     return items.filter((item) => {
-      const matchesFilter = filter === 'todas'
-        || (filter === 'en-curso' && isPending(item.estado))
-        || (filter === 'completadas' && item.estado === 'COMPLETADO_APROBADO')
-        || (filter === 'revisar' && (item.estado === 'VENCIDO' || item.estado === 'RECHAZADA'))
-      if (!matchesFilter) return false
       return !term || [item.numero, item.datos.razonSocial, item.datos.email, item.datos.legajo]
         .join(' ').toLocaleLowerCase('es-AR').includes(term)
     })
-  }, [items, query, filter])
+  }, [items, query, filter, loadedFilter])
 
-  const inProgressCount = items.filter((item) => isPending(item.estado)).length
-  const completedCount = items.filter((item) => item.estado === 'COMPLETADO_APROBADO').length
-  const attentionCount = items.filter((item) => item.estado === 'VENCIDO' || item.estado === 'RECHAZADA').length
-  const attachedDocumentCount = items.reduce((count, item) => count + item.documentCount, 0)
+  async function correctionRequest(id: string, accion: 'abrir' | 'enviar' | 'cancelar' | 'resolver-reporte', options?: { motivo?: string; origen?: OrigenReporteIngreso; creadoEn?: string }) {
+    const response = await fetch(`/api/admin/solicitudes/ingreso/${id}/correccion`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accion, ...options }),
+    })
+    const body = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(body.error ?? 'No se pudo completar la acción.')
+    return body
+  }
+
+  async function openCorrection(item: SolicitudIngresoResumen, edit: boolean) {
+    const rectificar = item.estado === 'COMPLETADO_APROBADO'
+    const motivo = window.prompt(rectificar
+      ? 'Indicá el motivo de la rectificación. La versión aprobada seguirá vigente hasta que se complete la nueva.'
+      : 'Indicá el motivo de la corrección. Al abrirla se anularán los enlaces de aval actuales.',
+      item.reportes?.verificado?.estado === 'pendiente' ? item.reportes.verificado.motivo : '')
+    if (!motivo?.trim()) return
+    setBusy(`${item.id}:correccion`)
+    setNotice('')
+    let opened = false
+    try {
+      const body = await correctionRequest(item.id, 'abrir', { motivo })
+      if (typeof body.id !== 'string') throw new Error('No se pudo confirmar la nueva versión. Actualizá la bandeja antes de reintentar.')
+      opened = true
+      if (edit) { window.location.assign(`/admin/solicitudes/${encodeURIComponent(body.id)}/editar`); return }
+      const send = await correctionRequest(body.id, 'enviar')
+      setNotice(send.emailEnviado ? 'Se abrió la nueva versión y se envió el enlace al solicitante.' : 'La versión se abrió, pero el correo falló. Podés reenviar el enlace desde En curso.')
+    } catch (cause) {
+      setNotice(opened ? 'Se abrió la nueva versión, pero no se pudo confirmar el envío. Revisá la pestaña En curso.' : cause instanceof Error ? cause.message : 'No se pudo abrir la corrección.')
+    } finally {
+      setBusy('')
+      setDetails({})
+      setDetailEpoch((previous) => previous + 1)
+      if (opened && filter !== 'en-curso') setFilter('en-curso')
+      else await load(false)
+    }
+  }
+
+  async function updateCorrection(item: SolicitudIngresoResumen, accion: 'enviar' | 'cancelar') {
+    const message = accion === 'cancelar'
+      ? '¿Cancelar esta versión? Se revocará el acceso y las invitaciones, pero se conservará el historial.'
+      : '¿Enviar un enlace al correo registrado? Todo enlace o sesión de corrección anterior dejará de funcionar.'
+    if (!window.confirm(message)) return
+    setBusy(`${item.id}:correccion`)
+    try {
+      const body = await correctionRequest(item.id, accion)
+      setNotice(accion === 'cancelar' ? 'La versión fue cancelada y quedó en el historial.' : body.emailEnviado
+        ? 'Se envió un nuevo enlace al correo registrado.' : 'No se pudo enviar el correo. Podés volver a intentarlo sin perder los cambios.')
+      setDetails({})
+      setDetailEpoch((previous) => previous + 1)
+      if (accion === 'enviar' && filter !== 'en-curso') setFilter('en-curso')
+      else await load(false)
+    } catch (cause) {
+      setNotice(cause instanceof Error ? cause.message : 'No se pudo completar la acción.')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function closeReport(id: string, origen: OrigenReporteIngreso, creadoEn: string) {
+    if (!window.confirm('¿Marcar el aviso como atendido? Esto no modifica los datos ni las firmas de la solicitud.')) return
+    setBusy(`${id}:reporte`)
+    try {
+      await correctionRequest(id, 'resolver-reporte', { origen, creadoEn })
+      setNotice('Aviso marcado como atendido.')
+      await load(false)
+    } catch (cause) {
+      setNotice(cause instanceof Error ? cause.message : 'No se pudo cerrar el aviso.')
+    } finally {
+      setBusy('')
+    }
+  }
 
   async function resend(item: SolicitudIngresoResumen) {
     setBusy(`${item.id}:resend`)
@@ -236,6 +322,7 @@ export default function SolicitudesIngresoAdmin() {
         delete next[item.id]
         return next
       })
+      await load(false)
     } catch (cause) {
       setMessages((current) => ({ ...current, [item.id]: cause instanceof Error ? cause.message : 'No se pudo eliminar la solicitud.' }))
     } finally {
@@ -311,8 +398,8 @@ export default function SolicitudesIngresoAdmin() {
         </div>
         <button
           type="button"
-          onClick={() => void load()}
-          disabled={loading}
+          onClick={() => { setDetails({}); setDetailEpoch((previous) => previous + 1); void load() }}
+          disabled={loading || !!busy}
           className="inline-flex h-11 items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 shadow-sm transition hover:border-slate-300 hover:bg-slate-50 disabled:cursor-wait disabled:opacity-60"
         >
           {loading ? <FiLoader className="animate-spin" /> : <FiRefreshCw />}
@@ -321,10 +408,10 @@ export default function SolicitudesIngresoAdmin() {
       </header>
 
       <div className="mb-7 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <StatCard title="Solicitudes" value={items.length} detail="Expedientes recibidos" icon={FiFileText} tone="blue" />
-        <StatCard title="En curso" value={inProgressCount} detail="Esperando firmas" icon={FiClock} tone="amber" />
-        <StatCard title="Completadas" value={completedCount} detail="Circuito de firmas finalizado" icon={FiCheckCircle} tone="green" />
-        <StatCard title="Documentos" value={attachedDocumentCount} detail="Archivos adjuntos recibidos" icon={FiImage} tone="slate" />
+        <StatCard title="Completadas" value={counts.completadas} detail="Circuito de firmas finalizado" icon={FiCheckCircle} tone="green" />
+        <StatCard title="En curso" value={counts['en-curso']} detail="Esperando firmas o correcciones" icon={FiClock} tone="amber" />
+        <StatCard title="Revisar" value={counts.revisar} detail="Avisos de error y trámites que requieren atención" icon={FiAlertCircle} tone="blue" />
+        <StatCard title="Borrador" value={counts.borrador} detail="Solicitudes sin enviar" icon={FiFileText} tone="slate" />
       </div>
 
       <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
@@ -347,12 +434,12 @@ export default function SolicitudesIngresoAdmin() {
             </label>
           </div>
           <div className="mt-4 flex flex-wrap gap-2" role="group" aria-label="Filtrar solicitudes por estado">
-            <FilterButton label="Todas" count={items.length} active={filter === 'todas'} onClick={() => setFilter('todas')} />
-            <FilterButton label="En curso" count={inProgressCount} active={filter === 'en-curso'} onClick={() => setFilter('en-curso')} />
-            <FilterButton label="Completadas" count={completedCount} active={filter === 'completadas'} onClick={() => setFilter('completadas')} />
-            <FilterButton label="Revisar" count={attentionCount} active={filter === 'revisar'} onClick={() => setFilter('revisar')} />
+            {BANDEJA_INGRESO.map(({ id, label }) => (
+              <FilterButton key={id} label={label} count={counts[id]} active={filter === id} disabled={!!busy} onClick={() => setFilter(id)} />
+            ))}
           </div>
         </div>
+        {notice ? <p role="status" className="m-4 rounded-xl bg-primary-50 p-4 text-sm text-primary-900">{notice}</p> : null}
 
         {error ? (
           <div className="m-4 flex items-start gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800 sm:m-5">
@@ -360,7 +447,7 @@ export default function SolicitudesIngresoAdmin() {
           </div>
         ) : null}
 
-        {loading ? (
+        {loading || (!error && loadedFilter !== filter) ? (
           <div className="space-y-3 p-4 sm:p-5" aria-label="Cargando solicitudes">
             {[0, 1, 2].map((key) => <div key={key} className="animate-pulse rounded-2xl border border-slate-100 p-5"><div className="h-4 w-1/3 rounded bg-slate-200" /><div className="mt-4 h-12 rounded bg-slate-100" /></div>)}
           </div>
@@ -371,6 +458,12 @@ export default function SolicitudesIngresoAdmin() {
               const deleting = busy === `${item.id}:delete`
               const resending = busy === `${item.id}:resend`
               const resendingFinal = busy === `${item.id}:final`
+              const editing = busy === `${item.id}:correccion`
+              const reportes = Object.entries(item.reportes ?? {}) as [OrigenReporteIngreso, ReporteIngreso][]
+              const correctionDraft = item.estado === 'EN_CORRECCION' || item.estado === 'CORRECCION_VENCIDA'
+              const canOpen = !item.siguienteId && !!item.firmas.solicitante && (
+                item.estado === 'COMPLETADO_APROBADO' || isPending(item.estado) || item.estado === 'VENCIDO' || item.estado === 'RECHAZADA'
+              )
               return (
                 <article key={item.id} className="p-4 transition-colors hover:bg-slate-50/40 sm:p-5">
                   <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
@@ -383,13 +476,37 @@ export default function SolicitudesIngresoAdmin() {
                       </div>
                       <p className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
                         <span className="font-semibold text-slate-700">{item.numero}</span><span aria-hidden="true">·</span>
+                        {item.revision || item.tieneHistorial ? <span>Versión {item.version ?? 1}{item.revision?.tipo === 'rectificacion' ? ' · Rectificación' : ''}</span> : null}
+                        {item.estado === 'COMPLETADO_APROBADO' && item.siguienteId ? <span>· Rectificación abierta (sigue vigente)</span> : null}
                         <span>{item.datos.categoria || 'Categoría sin indicar'}</span><span aria-hidden="true">·</span>
                         <span>Recibida {date(item.createdAt)}</span>
                       </p>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
-                      {isPending(item.estado) || item.estado === 'VENCIDO' ? (
+                      {item.estado === 'BORRADOR' || correctionDraft ? (
+                        <Link href={`/admin/solicitudes/${item.id}/editar`} className={editClass}><FiEdit2 /> Editar solicitud</Link>
+                      ) : null}
+                      {canOpen ? (
+                        <>
+                          <button type="button" disabled={!!busy} onClick={() => void openCorrection(item, false)} className={editClass}>
+                            {editing ? <FiLoader className="animate-spin" /> : <FiMail />}
+                            {item.estado === 'COMPLETADO_APROBADO' ? 'Iniciar rectificación' : 'Reabrir para corrección'}
+                          </button>
+                          <button type="button" disabled={!!busy} onClick={() => void openCorrection(item, true)} className={editClass}>
+                            <FiEdit2 /> {item.estado === 'COMPLETADO_APROBADO' ? 'Editar rectificación' : 'Editar solicitud'}
+                          </button>
+                        </>
+                      ) : null}
+                      {correctionDraft ? (
+                        <button type="button" disabled={!!busy} onClick={() => void updateCorrection(item, 'enviar')} className={editClass}>
+                          {editing ? <FiLoader className="animate-spin" /> : <FiMail />} {item.correoCorreccion ? 'Reemitir enlace' : 'Enviar enlace'}
+                        </button>
+                      ) : null}
+                      {item.revision && item.estado !== 'COMPLETADO_APROBADO' && item.estado !== 'ARCHIVADA' ? (
+                        <button type="button" disabled={!!busy} onClick={() => void updateCorrection(item, 'cancelar')} className={editClass}><FiX /> Cancelar versión</button>
+                      ) : null}
+                      {item.firmas.solicitante && (isPending(item.estado) || item.estado === 'VENCIDO') ? (
                         <button
                           type="button"
                           disabled={busy !== ''}
@@ -417,14 +534,14 @@ export default function SolicitudesIngresoAdmin() {
                           className="inline-flex h-9 items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 text-xs font-semibold text-amber-800 transition hover:bg-amber-100 disabled:cursor-wait disabled:opacity-60"
                         >{resendingFinal ? <FiLoader className="animate-spin" /> : <FiMail />} Reenviar expediente por email</button>
                       ) : null}
-                      <button
+                      {!item.revision && !item.tieneHistorial && !prioridadReportesIngreso(item.reportes) ? <button
                         type="button"
                         disabled={busy !== ''}
                         onClick={() => void remove(item)}
                         aria-label={`Eliminar solicitud ${item.numero}`}
                         title="Eliminar solicitud"
                         className="inline-flex size-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-wait disabled:opacity-50"
-                      >{deleting ? <FiLoader className="animate-spin" /> : <FiTrash2 />}</button>
+                      >{deleting ? <FiLoader className="animate-spin" /> : <FiTrash2 />}</button> : null}
                     </div>
                   </div>
 
@@ -446,19 +563,65 @@ export default function SolicitudesIngresoAdmin() {
                       <FiCheckCircle className="shrink-0" aria-hidden="true" />{messages[item.id]}
                     </p>
                   ) : null}
+                  {correctionDraft ? <p className="mt-3 text-xs text-slate-600">Correo de corrección: {notificationLabel(item.correoCorreccion)}{item.expiresAt ? ` · Vencimiento: ${date(item.expiresAt)}` : ''}</p> : null}
+                  {reportes.length ? (
+                    <div className="mt-4 space-y-2" aria-label="Avisos de error">
+                      {reportes.map(([origen, reporte]) => {
+                        const abierto = reporte.estado === 'pendiente'
+                        const prioritario = abierto && esReportePrioritario(reporte.tipo)
+                        return (
+                          <section key={origen} className={`rounded-xl border px-4 py-3 text-sm ${prioritario ? 'border-rose-200 bg-rose-50 text-rose-950' : abierto ? 'border-amber-200 bg-amber-50 text-amber-950' : 'border-slate-200 bg-slate-50 text-slate-600'}`}>
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <h4 className="font-semibold">{prioritario ? 'Prioritario · ' : ''}{TIPOS_REPORTE_INGRESO[reporte.tipo]}{abierto ? ' · Pendiente' : ' · Atendido'}</h4>
+                                <p className="mt-0.5 text-xs">{origen === 'verificado' ? 'Correo registrado verificado' : 'Aviso sin verificar'} · {date(reporte.creadoEn)}</p>
+                              </div>
+                              {abierto ? <button type="button" disabled={!!busy} onClick={() => void closeReport(item.id, origen, reporte.creadoEn)} className={editClass}><FiCheck /> Marcar atendido</button> : null}
+                            </div>
+                            <p className="mt-2 whitespace-pre-wrap break-words">{reporte.motivo}</p>
+                            {reporte.contacto ? <p className="mt-1 break-all text-xs">Contacto informado (no verificado): {reporte.contacto}</p> : null}
+                            {reporte.resueltoPor ? <p className="mt-1 text-xs">Atendido por {reporte.resueltoPor} · {date(reporte.resueltoEn ?? null)}</p> : null}
+                          </section>
+                        )
+                      })}
+                    </div>
+                  ) : null}
 
-                  <details className="group mt-4 border-t border-slate-100 pt-3" onToggle={(event) => { if (event.currentTarget.open) void loadDetail(item.id) }}>
+                  <details key={detailEpoch} className="group mt-4 border-t border-slate-100 pt-3" onToggle={(event) => { if (event.currentTarget.open) void loadDetail(item.id) }}>
                     <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-xl py-2 text-sm font-semibold text-slate-700 outline-none transition hover:text-primary-700 focus-visible:ring-2 focus-visible:ring-primary-500 [&::-webkit-details-marker]:hidden">
                       <span className="inline-flex items-center gap-2"><FiFileText className="text-primary-600" aria-hidden="true" /> Revisar expediente, documentos y auditoría</span>
                       <FiChevronDown className="shrink-0 text-slate-400 transition-transform group-open:rotate-180" aria-hidden="true" />
                     </summary>
                     {detail ? (
                       <div className="mt-3 space-y-4">
+                        {history[item.id]?.length ? (
+                          <DetailSection title="Historial de versiones">
+                            <ul className="space-y-2 text-sm">
+                              {history[item.id].map((entry) => (
+                                <li key={entry.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-100 p-3">
+                                  <div className="min-w-0 break-words">
+                                    <p className="font-semibold">Versión {entry.version} · {ESTADO_LABEL[entry.estado]}{entry.estadoAnterior && entry.estado === 'ARCHIVADA' ? ` (${ESTADO_LABEL[entry.estadoAnterior]})` : ''}</p>
+                                    {entry.revision ? <p className="text-xs text-slate-600">{entry.revision.motivo} · {entry.revision.abiertaPor} · {date(entry.revision.abiertaEn)}</p> : null}
+                                    {entry.canceladaPor ? <p className="text-xs text-slate-600">Cancelada por {entry.canceladaPor} · {date(entry.canceladaEn ?? null)}</p> : null}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-3 text-xs font-semibold text-primary-700">
+                                    <button type="button" aria-pressed={detail.id === entry.id} disabled={!!busy || detail.id === entry.id} onClick={() => void loadDetail(item.id, entry.id)} className="hover:underline disabled:text-slate-500">
+                                      {entry.id === detail.id ? 'En pantalla' : 'Ver esta versión'}
+                                    </button>
+                                    {entry.pdfDisponible ? <a href={`/api/admin/solicitudes/ingreso/${entry.id}/expediente?original=1`} className="hover:underline" target="_blank" rel="noreferrer">PDF original</a> : null}
+                                  </div>
+                                </li>
+                              ))}
+                            </ul>
+                            <p className="mt-3 text-xs font-semibold text-primary-800">Mostrando datos y firmas de la versión {detail.version ?? 1}.</p>
+                            {detailErrors[item.id] ? <p role="alert" className="mt-2 text-xs text-rose-700">{detailErrors[item.id]}</p> : null}
+                          </DetailSection>
+                        ) : null}
                         <DocumentGallery
-                          itemId={item.id}
+                          itemId={detail.id}
                           documents={detail.documentos}
-                          onPreview={(slot, document) => void openPreview(item.id, slot, document)}
-                          onDownload={(slot) => void openDownload(`/api/admin/solicitudes/ingreso/${item.id}/documentos/${slot}`)}
+                          onPreview={(slot, document) => void openPreview(detail.id, slot, document)}
+                          onDownload={(slot) => void openDownload(`/api/admin/solicitudes/ingreso/${detail.id}/documentos/${slot}`)}
                           previewBusy={previewBusy}
                         />
                         <div className="grid items-start gap-4 xl:grid-cols-2">
@@ -576,8 +739,8 @@ export default function SolicitudesIngresoAdmin() {
         ) : (
           <div className="px-5 py-16 text-center">
             <div className="mx-auto flex size-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-400"><FiSearch size={20} /></div>
-            <h3 className="mt-4 text-sm font-bold text-slate-800">{items.length ? 'No encontramos coincidencias' : 'Todavía no hay solicitudes'}</h3>
-            <p className="mt-1 text-sm text-slate-500">{items.length ? 'Probá con otro término o cambiá el filtro de estado.' : 'Las nuevas solicitudes digitales van a aparecer en esta bandeja.'}</p>
+            <h3 className="mt-4 text-sm font-bold text-slate-800">{query.trim() ? 'No encontramos coincidencias' : 'No hay solicitudes en esta categoría'}</h3>
+            <p className="mt-1 text-sm text-slate-500">{query.trim() ? 'Probá con otro término o elegí otra categoría.' : 'Podés elegir otra categoría para consultar los demás trámites.'}</p>
           </div>
         )}
       </section>
@@ -615,11 +778,12 @@ function StatCard({ title, value, detail, icon: Icon, tone }: {
   )
 }
 
-function FilterButton({ label, count, active, onClick }: { label: string; count: number; active: boolean; onClick: () => void }) {
+function FilterButton({ label, count, active, onClick, disabled }: { label: string; count: number; active: boolean; onClick: () => void; disabled: boolean }) {
   return (
     <button
       type="button"
       aria-pressed={active}
+      disabled={disabled}
       onClick={onClick}
       className={`inline-flex h-9 items-center gap-2 rounded-lg border px-3 text-xs font-semibold transition ${active ? 'border-primary-200 bg-primary-50 text-primary-800' : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50'}`}
     >{label}<span className={`rounded-md px-1.5 py-0.5 text-[10px] ${active ? 'bg-white/80 text-primary-800' : 'bg-slate-100 text-slate-500'}`}>{count}</span></button>

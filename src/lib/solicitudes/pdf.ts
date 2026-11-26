@@ -189,7 +189,7 @@ export async function generarExpedientePdf(solicitud: SolicitudIngreso): Promise
 
   const d = solicitud.datos
   drawFieldGrid([
-    { label: 'NÚMERO DE SOLICITUD', value: solicitud.numero },
+    { label: 'NÚMERO DE SOLICITUD', value: solicitud.version && solicitud.version > 1 ? `${solicitud.numero} · Versión ${solicitud.version}` : solicitud.numero },
     { label: 'CATEGORÍA', value: d.categoria },
     { label: 'ESTADO', value: estadoLegible(solicitud.estado) },
     { label: 'FECHA DE INICIO', value: formatDate(solicitud.createdAt) },
@@ -466,6 +466,9 @@ function estadoLegible(estado: SolicitudIngreso['estado']) {
     COMPLETADO_APROBADO: 'Completado',
     VENCIDO: 'Vencido',
     RECHAZADA: 'Rechazada',
+    EN_CORRECCION: 'En corrección',
+    CORRECCION_VENCIDA: 'Corrección vencida',
+    ARCHIVADA: 'Histórica',
   }
   return labels[estado]
 }

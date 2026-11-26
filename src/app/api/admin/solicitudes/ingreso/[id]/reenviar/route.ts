@@ -21,7 +21,7 @@ export async function POST(_request: Request, { params }: Params) {
     } catch (error) {
       console.error('[resend-admin-invitation]', error)
     } finally {
-      await guardarNotificacion(params.id, invitation.paso === 1 ? 'aval1' : 'aval2', sent).catch((error) => console.error('[save-resend-notification]', error))
+      await guardarNotificacion(params.id, invitation.paso === 1 ? 'aval1' : 'aval2', sent, invitation.token).catch((error) => console.error('[save-resend-notification]', error))
     }
     return NextResponse.json({ ok: sent, message: sent ? 'Enlace reenviado.' : 'No se pudo enviar el email.' }, { status: sent ? 200 : 502 })
   } catch (error) {

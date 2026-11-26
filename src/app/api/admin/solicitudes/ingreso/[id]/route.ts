@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server'
 
 import { handleApiError } from '@/lib/admin/api-error'
 import { requireIngresoAdmin } from '@/lib/solicitudes/admin'
-import { eliminarSolicitudIngreso, obtenerSolicitudIngreso } from '@/lib/solicitudes/service'
+import { eliminarSolicitudIngreso, historialIngreso, obtenerSolicitudIngreso } from '@/lib/solicitudes/service'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -14,7 +14,7 @@ export async function GET(_request: Request, { params }: Params) {
     await requireIngresoAdmin()
     const item = await obtenerSolicitudIngreso(params.id)
     if (!item) return NextResponse.json({ error: 'No se encontró la solicitud.' }, { status: 404 })
-    return NextResponse.json({ item }, { headers: { 'Cache-Control': 'no-store' } })
+    return NextResponse.json({ item, historial: await historialIngreso(item) }, { headers: { 'Cache-Control': 'no-store' } })
   } catch (error) {
     return handleApiError(error)
   }

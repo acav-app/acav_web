@@ -16,6 +16,7 @@
     "test:emails": "node --test scripts/test-solicitud-emails.cjs",
     "test:admin-session": "node --test scripts/test-admin-session.cjs",
     "test:solicitud-api": "node --test scripts/test-solicitud-api.cjs",
+    "test:solicitud-correcciones": "node --test scripts/test-solicitud-correcciones.cjs",
     "import:socios": "node scripts/import-socios.mjs"
   },
   "dependencies": {

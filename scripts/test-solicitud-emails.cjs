@@ -124,6 +124,35 @@ test('dynamic content and action URLs are escaped, including long names', async 
   assert.equal(api.escapeHtml(`<&>"'`), '&lt;&amp;&gt;&quot;&#39;')
 })
 
+test('correction email uses the recorded recipient and keeps the token out of the HTTP URL', async (t) => {
+  const { api, messages } = setup(t)
+  const token = 'x'.repeat(43)
+  await api.enviarEnlaceCorreccion({ id: 'revision-test', token, email: 'registrado@example.com', numero: 'ACAV-TEST', tipo: 'rectificacion' })
+  const [message] = messages
+  const link = new URL(message.text.match(/https:\/\/\S+\/correccion\/\S+/)[0])
+  assert.deepEqual(message.to, ['registrado@example.com'])
+  assert.equal(link.pathname, '/socios/asociate/correccion/revision-test')
+  assert.equal(link.search, '')
+  assert.equal(link.hash, `#${token}`)
+  assert.match(message.text, /un solo uso/)
+  assert.match(message.html, /Rectificación/i)
+})
+
+test('receipt offers the report action without a secret, and the separate verification expires in 30 minutes', async (t) => {
+  const { api, messages } = setup(t)
+  const numero = 'ACAV-TEST'
+  const id = 'demo-reporte'
+  const email = 'registro@example.com'
+  const token = 'y'.repeat(43)
+  await api.enviarResumenSolicitante({ numero, solicitudId: id, email, agencia: 'Demo', tipo: 'recibida', estado: 'Recibida', mensaje: 'Todo listo' })
+  await api.enviarVerificacionReporteIngreso({ id, numero, email, token })
+  const url = `https://acav.example.com/socios/asociate/avisar/${id}`
+  assert.ok(messages[0].html.includes(`href="${url}"`))
+  assert.ok(!messages[0].html.includes(token))
+  assert.ok(messages[1].html.includes(`href="${url}#${token}"`))
+  assert.match(messages[1].text, /30 minutos/)
+})
+
 test('email failures are still propagated and final notifications attempt every recipient', async (t) => {
   const { api, messages } = setup(t, async () => ({ error: { message: 'Simulated delivery failure' } }))
   await assert.rejects(api.enviarInvitacionAval({ email: 'aval@example.com', agencia: 'Agencia', numero: 'TEST', paso: 1, token: 'token' }), /Simulated delivery failure/)

@@ -1,11 +1,13 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import Link from 'next/link'
 import { FiArrowLeft, FiArrowRight, FiCheck, FiCheckCircle, FiLoader, FiSave, FiSend } from 'react-icons/fi'
 
 import { validarCuit, solicitudIngresoSchema } from '@/lib/solicitudes/schema'
 import { SolicitudApiError, solicitudApiRequest } from '@/lib/solicitudes/api-client'
-import { initializeSolicitudDraft, type DraftCredentials, type InitializedDraft } from '@/lib/solicitudes/draft-client'
+import { initializeSolicitudDraft, recuperarEdicionIngreso, urlEdicionIngreso, type DraftCredentials, type InitializedDraft } from '@/lib/solicitudes/draft-client'
+import { rutaReportarIngreso } from '@/lib/solicitudes/reportes'
 import { esUrlValida, validarFechaNacimiento, validarPerfilSocial, validarTelefonoArgentino } from '@/lib/solicitudes/validation'
 import {
   DATOS_INGRESO_VACIOS,
@@ -22,7 +24,7 @@ import {
   type RedesSociales,
   type RepresentanteIngreso,
 } from '@/lib/solicitudes/types'
-import PrivateDocumentInput from './private-document-input'
+import PrivateDocumentInput, { getSavedDocumentUrl } from './private-document-input'
 import SignaturePad from './signature-pad'
 
 type DocumentoUI = Omit<DocumentoGuardado, 'key'>
@@ -281,7 +283,7 @@ function Skeleton() {
   )
 }
 
-export default function SolicitudIngresoWizard() {
+export default function SolicitudIngresoWizard({ solicitudId, admin = false }: { solicitudId?: string; admin?: boolean }) {
   const [draft, setDraft] = useState<DraftCredentials | null>(null)
   const [data, setData] = useState<DatosIngreso>(DATOS_INGRESO_VACIOS)
   const [documents, setDocuments] = useState<Partial<Record<DocumentoIngreso, DocumentoUI>>>({})
@@ -291,35 +293,46 @@ export default function SolicitudIngresoWizard() {
   const [signerApellidos, setSignerApellidos] = useState('')
   const [signerNombres, setSignerNombres] = useState('')
   const [accepted, setAccepted] = useState(false)
+  const [revisionConfirmada, setRevisionConfirmada] = useState(false)
   const [loading, setLoading] = useState(true)
   const [initializationAttempt, setInitializationAttempt] = useState(0)
   const [sending, setSending] = useState(false)
   const [saved, setSaved] = useState(false)
   const [saveError, setSaveError] = useState('')
   const [formError, setFormError] = useState('')
-  const [success, setSuccess] = useState<{ numero: string; emailEnviado: boolean; emailSolicitanteEnviado: boolean } | null>(null)
+  const [motivo, setMotivo] = useState<string>()
+  const [documentBusy, setDocumentBusy] = useState(false)
+  const [success, setSuccess] = useState<{ id: string; numero: string; emailEnviado: boolean; emailSolicitanteEnviado: boolean } | null>(null)
   const initPromise = useRef<Promise<InitializedDraft> | null>(null)
   const saveQueue = useRef<Promise<unknown>>(Promise.resolve())
   const initialized = useRef(false)
   const dirtyRevision = useRef(0)
   const savedRevision = useRef(0)
   const inFlightRevision = useRef<number | null>(null)
+  const editRevision = useRef(0)
   const dataRef = useRef(data)
   dataRef.current = data
+
+  useEffect(() => { setRevisionConfirmada(false) }, [documents, data.avales, data.email])
 
   useEffect(() => {
     let active = true
     if (!initPromise.current) {
-      initPromise.current = initializeSolicitudDraft({ read: readDraftCredentials, write: persistDraftCredentials, clear: clearDraftCredentials })
+      initPromise.current = solicitudId
+        ? recuperarEdicionIngreso(solicitudId, admin)
+        : initializeSolicitudDraft({ read: readDraftCredentials, write: persistDraftCredentials, clear: clearDraftCredentials })
     }
     initPromise.current.then((initializedDraft) => {
       if (active) {
         setDraft(initializedDraft.credentials)
         setData(initializedDraft.data)
         setDocuments(initializedDraft.documents)
+        setMotivo(initializedDraft.motivo)
+        editRevision.current = initializedDraft.editRevision
         dirtyRevision.current = 0
         savedRevision.current = 0
         initialized.current = true
+        setSaved(true)
         setLoading(false)
       }
     }).catch((error: unknown) => {
@@ -330,7 +343,7 @@ export default function SolicitudIngresoWizard() {
       }
     })
     return () => { active = false }
-  }, [initializationAttempt])
+  }, [initializationAttempt, solicitudId, admin])
 
   const saveData = useCallback((payload: DatosIngreso, revision = dirtyRevision.current) => {
     if (!draft) return Promise.resolve()
@@ -340,13 +353,14 @@ export default function SolicitudIngresoWizard() {
     const task = saveQueue.current.catch(() => undefined).then(async () => {
       inFlightRevision.current = revision
       try {
-        const result = await solicitudApiRequest<{ ok?: boolean }>(`/api/solicitudes/ingreso/${draft.id}`, {
+        const result = await solicitudApiRequest<{ ok?: boolean; editRevision?: number }>(urlEdicionIngreso(draft.id, '', admin), {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ datos: payload, editRevision: editRevision.current }),
           keepalive: true,
         }, 'No se pudo guardar el borrador.')
-        if (result.ok !== true) throw new SolicitudApiError('No se pudo confirmar el guardado. Tus cambios siguen en el formulario; volvé a intentar.', 200, 'INVALID_API_RESPONSE')
+        if (result.ok !== true || typeof result.editRevision !== 'number') throw new SolicitudApiError('No se pudo confirmar el guardado. Tus cambios siguen en el formulario; volvé a intentar.', 200, 'INVALID_API_RESPONSE')
+        editRevision.current = result.editRevision
         savedRevision.current = Math.max(savedRevision.current, revision)
         if (revision === dirtyRevision.current) setSaved(true)
       } finally {
@@ -355,7 +369,7 @@ export default function SolicitudIngresoWizard() {
     })
     saveQueue.current = task
     return task
-  }, [draft])
+  }, [draft, admin])
 
   useEffect(() => {
     if (!draft || !initialized.current || success) return
@@ -376,17 +390,17 @@ export default function SolicitudIngresoWizard() {
     if (!draft || success) return
     const savePendingOnExit = () => {
       const revision = dirtyRevision.current
-      if (revision <= savedRevision.current || inFlightRevision.current === revision) return
-      void fetch(`/api/solicitudes/ingreso/${draft.id}`, {
+      if (revision <= savedRevision.current || inFlightRevision.current !== null) return
+      void fetch(urlEdicionIngreso(draft.id, '', admin), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(dataRef.current),
+        body: JSON.stringify({ datos: dataRef.current, editRevision: editRevision.current }),
         keepalive: true,
       }).catch(() => undefined)
     }
     window.addEventListener('pagehide', savePendingOnExit)
     return () => window.removeEventListener('pagehide', savePendingOnExit)
-  }, [draft, success])
+  }, [draft, success, admin])
 
   const requiredDocumentCount = useMemo(() => DOCUMENTOS_OBLIGATORIOS.filter((slot) => documents[slot]).length, [documents])
   const optionalDocumentCount = useMemo(() => DOCUMENTOS_OPCIONALES.filter((slot) => documents[slot]).length, [documents])
@@ -437,8 +451,9 @@ export default function SolicitudIngresoWizard() {
   }
 
   async function nextStep() {
+    if (documentBusy || sending) return
     setFormError('')
-    const nextErrors = validateStep(step, data, documents)
+    const nextErrors = admin ? {} : validateStep(step, data, documents)
     if (Object.keys(nextErrors).length) {
       setErrors(nextErrors)
       const first = Object.values(nextErrors)[0]
@@ -453,17 +468,31 @@ export default function SolicitudIngresoWizard() {
       document.getElementById('solicitud')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : 'No se pudo guardar el borrador.')
-      setFormError('No pudimos guardar tus cambios. Revisá tu conexión y volvé a intentar.')
+      setFormError(error instanceof Error ? error.message : 'No pudimos guardar tus cambios. Revisá tu conexión y volvé a intentar.')
+    }
+  }
+
+  async function saveAndExit() {
+    setSending(true)
+    setFormError('')
+    try {
+      await saveData(data)
+      window.location.assign('/admin/solicitudes')
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : 'No se pudieron guardar los cambios.')
+      setSending(false)
     }
   }
 
   async function sendApplication() {
+    if (admin || documentBusy || sending) return
     setFormError('')
     const parsed = solicitudIngresoSchema.safeParse(data)
     if (!parsed.success) {
       setFormError(parsed.error.issues[0]?.message ?? 'Revisá los campos obligatorios.')
       return
     }
+    if (!revisionConfirmada) { setFormError('Confirmá que revisaste los adjuntos y los correos antes de enviar.'); return }
     if (!signature) { setFormError('Agregá tu firma manuscrita para continuar.'); return }
     if (!signerNombres.trim() || !signerApellidos.trim()) { setFormError('Indicá los nombres y apellidos de quien firma por la agencia.'); return }
     if (!accepted) { setFormError('Aceptá la declaración y el tratamiento de datos para enviar.'); return }
@@ -476,21 +505,36 @@ export default function SolicitudIngresoWizard() {
       const body = await solicitudApiRequest<{ numero: string; emailEnviado: boolean; emailSolicitanteEnviado?: boolean }>(`/api/solicitudes/ingreso/${draft.id}/enviar`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ datos: data, firmaApellidos: signerApellidos, firmaNombres: signerNombres, firmaImagen: signature, aceptaDeclaracion: accepted }),
+        body: JSON.stringify({ datos: data, editRevision: editRevision.current, firmaApellidos: signerApellidos, firmaNombres: signerNombres, firmaImagen: signature, aceptaDeclaracion: accepted }),
       }, 'No se pudo enviar la solicitud.')
       if (typeof body.numero !== 'string' || !body.numero.trim()) {
         throw new SolicitudApiError('No se pudo confirmar el envío. Conservamos la referencia de tu borrador; verificá el estado con ACAV antes de volver a enviar.', 200, 'INVALID_API_RESPONSE')
       }
       setSuccess({
+        id: draft.id,
         numero: body.numero,
         emailEnviado: body.emailEnviado,
         emailSolicitanteEnviado: body.emailSolicitanteEnviado === true,
       })
-      clearDraftCredentials()
+      if (!solicitudId) clearDraftCredentials()
     } catch (error) {
       setFormError(error instanceof Error ? error.message : 'No se pudo enviar la solicitud. Tus datos guardados siguen disponibles para reintentar.')
     } finally {
       setSending(false)
+    }
+  }
+
+  async function openReviewDocument(slot: DocumentoIngreso) {
+    if (!draft) return
+    setFormError('')
+    const tab = window.open('about:blank', '_blank')
+    if (!tab) { setFormError('El navegador bloqueó la nueva pestaña. Permitila para abrir el archivo.'); return }
+    tab.opener = null
+    try {
+      tab.location.replace(await getSavedDocumentUrl(draft.id, slot, true, admin))
+    } catch (error) {
+      tab.close()
+      setFormError(error instanceof Error ? error.message : 'No se pudo abrir el archivo.')
     }
   }
 
@@ -513,6 +557,7 @@ export default function SolicitudIngresoWizard() {
             ? `Enviamos un resumen al correo principal de la agencia: ${data.email}.`
             : `No pudimos enviar el resumen al correo ${data.email}. Revisá la dirección o contactá a ACAV.`}
         </p>
+        <Link href={rutaReportarIngreso(success.id)} className="mt-5 inline-flex rounded-full border border-emerald-200 bg-white px-5 py-2.5 text-sm font-semibold text-primary-700 hover:underline">Detecté un error</Link>
         <div className="mx-auto mt-7 max-w-md rounded-2xl bg-white p-4 text-left text-sm text-slate-600 shadow-sm">
           <p className="font-semibold text-slate-800">Próximos pasos</p>
           <ol className="mt-3 space-y-2">
@@ -530,12 +575,13 @@ export default function SolicitudIngresoWizard() {
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <div>
           <p className="text-xs font-bold uppercase tracking-widest text-primary-600">Tu trámite</p>
-          <p className="mt-1 text-xs text-slate-500">Trámite {draft?.numero} · Borrador privado</p>
+          <p className="mt-1 text-xs text-slate-500">Trámite {draft?.numero} · {admin ? 'Edición administrativa' : solicitudId ? 'Corrección privada' : 'Borrador privado'}</p>
         </div>
         <div className="inline-flex items-center gap-2 text-xs text-slate-500" aria-live="polite">
           {saveError ? <span className="text-red-600">No se pudo guardar automáticamente</span> : saved ? <><FiCheck className="text-emerald-600" /> Guardado</> : <><FiSave /> Cambios pendientes de guardar…</>}
         </div>
       </div>
+      {motivo ? <p className="mb-5 rounded-xl bg-primary-50 p-4 text-sm text-primary-900"><strong>Motivo:</strong> {motivo}</p> : null}
 
       <div className="mb-5 rounded-2xl border border-slate-200 bg-white p-4 md:p-5">
         <div className="mb-3 flex items-center justify-between text-xs font-semibold text-slate-500"><span>Paso {step + 1} de {STEPS.length}</span><span>{Math.round(progress)}%</span></div>
@@ -544,7 +590,7 @@ export default function SolicitudIngresoWizard() {
           {STEPS.map((label, index) => (
             <li key={label} className={`text-center text-[10px] font-semibold sm:text-xs ${index === step ? 'text-primary-700' : index < step ? 'text-emerald-700' : 'text-slate-400'}`}>
               <span className={`mx-auto mb-1 flex size-7 items-center justify-center rounded-full text-xs ${index < step ? 'bg-emerald-100' : index === step ? 'bg-primary-100' : 'bg-slate-100'}`}>{index < step ? <FiCheck /> : index + 1}</span>
-              <span className="hidden sm:block">{label}</span>
+              <span className="hidden sm:block">{admin && index === 4 ? 'Revisión' : label}</span>
             </li>
           ))}
         </ol>
@@ -677,7 +723,10 @@ export default function SolicitudIngresoWizard() {
                 <div className="grid gap-3 sm:grid-cols-2">
                   {DOCUMENTOS_INGRESO.slice(0, 8).map((slot) => (
                     <div key={slot}>
-                      <PrivateDocumentInput solicitudId={draft.id} slot={slot} label={ETIQUETAS_DOCUMENTO[slot]} dni value={documents[slot]} onChange={(value) => setDocuments((current) => ({ ...current, [slot]: value }))} />
+                      <PrivateDocumentInput solicitudId={draft.id} slot={slot} label={ETIQUETAS_DOCUMENTO[slot]} dni value={documents[slot]}
+                        admin={admin} locked={documentBusy || sending} optional={!DOCUMENTOS_OBLIGATORIOS.includes(slot)}
+                        getRevision={() => editRevision.current} onBusy={setDocumentBusy}
+                        onChange={(value, revision) => { editRevision.current = revision; setDocuments((current) => ({ ...current, [slot]: value })) }} />
                       {errors[`documentos.${slot}`] ? <p className="mt-1 text-xs text-red-600">{errors[`documentos.${slot}`]}</p> : null}
                     </div>
                   ))}
@@ -688,7 +737,9 @@ export default function SolicitudIngresoWizard() {
                 <div className="grid gap-3 sm:grid-cols-2">
                   {DOCUMENTOS_INGRESO.slice(8).map((slot) => (
                     <div key={slot}>
-                      <PrivateDocumentInput solicitudId={draft.id} slot={slot} label={ETIQUETAS_DOCUMENTO[slot]} value={documents[slot]} onChange={(value) => setDocuments((current) => ({ ...current, [slot]: value }))} />
+                      <PrivateDocumentInput solicitudId={draft.id} slot={slot} label={ETIQUETAS_DOCUMENTO[slot]} value={documents[slot]}
+                        admin={admin} locked={documentBusy || sending} getRevision={() => editRevision.current} onBusy={setDocumentBusy}
+                        onChange={(value, revision) => { editRevision.current = revision; setDocuments((current) => ({ ...current, [slot]: value })) }} />
                       {errors[`documentos.${slot}`] ? <p className="mt-1 text-xs text-red-600">{errors[`documentos.${slot}`]}</p> : null}
                     </div>
                   ))}
@@ -700,8 +751,8 @@ export default function SolicitudIngresoWizard() {
 
         {step === 4 ? (
           <section aria-labelledby="step-revision">
-            <h3 id="step-revision" className="text-xl font-bold text-slate-900">Revisá y firmá la solicitud</h3>
-            <p className="mt-2 text-sm leading-6 text-slate-500">Confirmá tus datos y completá la firma para enviar la solicitud.</p>
+            <h3 id="step-revision" className="text-xl font-bold text-slate-900">{admin ? 'Revisá la solicitud' : 'Revisá y firmá la solicitud'}</h3>
+            <p className="mt-2 text-sm leading-6 text-slate-500">{admin ? 'Podés guardar estos cambios. Solo el solicitante puede firmar y enviar el trámite.' : 'Confirmá tus datos y completá la firma para enviar la solicitud.'}</p>
             <div className="mt-5 grid items-start gap-3 lg:grid-cols-3">
               <ReviewCard title="Agencia" onEdit={() => setStep(0)}>
                 <p className="font-semibold text-slate-800">{data.razonSocial || '—'}</p>
@@ -719,13 +770,13 @@ export default function SolicitudIngresoWizard() {
                   <li><span className="block text-[11px] font-semibold uppercase tracking-wide text-slate-400">Subdelegado</span>{nombreCompleto(data.subdelegado) || '—'}</li>
                 </ul>
               </ReviewCard>
-              <ReviewCard title="Avales" onEdit={() => setStep(2)}>
+              <ReviewCard title="Agencias y correos de los avales" onEdit={() => setStep(2)}>
                 <ul className="space-y-3">
                   {data.avales.map((aval, index) => (
                     <li key={index} className="min-w-0">
                       <span className="block text-[11px] font-semibold uppercase tracking-wide text-slate-400">Aval {index + 1}</span>
                       <span className="block font-medium text-slate-700">{aval.agencia || '—'}</span>
-                      <span className="block break-all text-xs text-slate-500">{aval.email || '—'}</span>
+                      <span className="block break-all text-xs font-semibold text-slate-700">{aval.email || 'Correo sin completar'}</span>
                     </li>
                   ))}
                 </ul>
@@ -740,14 +791,25 @@ export default function SolicitudIngresoWizard() {
                       <span className={`mt-0.5 flex size-4 items-center justify-center rounded-full ${documents[slot] ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-100 text-slate-400'}`}>
                         {documents[slot] ? <FiCheck className="text-[11px]" aria-hidden="true" /> : <span className="size-1 rounded-full bg-current" />}
                       </span>
-                      <span className="min-w-0 text-sm leading-5 text-slate-600">{ETIQUETAS_DOCUMENTO[slot]}</span>
+                      <div className="min-w-0 text-sm leading-5 text-slate-600">
+                        <span>{ETIQUETAS_DOCUMENTO[slot]}</span>
+                        {documents[slot] ? <>
+                          <p className="break-all text-xs font-semibold text-slate-800">{documents[slot]?.nombre}</p>
+                          <button type="button" className="text-xs font-semibold text-primary-700 underline" onClick={() => void openReviewDocument(slot)} aria-label={`Abrir ${ETIQUETAS_DOCUMENTO[slot]}`}>Abrir archivo</button>
+                        </> : <p className="text-xs text-slate-500">Sin adjuntar</p>}
+                      </div>
                     </li>
                   ))}
                 </ul>
               </ReviewCard>
             </div>
 
-            <div className="mt-5 overflow-hidden rounded-2xl border border-slate-200 bg-white">
+            {!admin ? <label className="mt-4 flex items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
+              <input type="checkbox" checked={revisionConfirmada} onChange={(event) => setRevisionConfirmada(event.target.checked)} className="mt-0.5 size-4 shrink-0 rounded border-slate-300 text-primary-600" />
+              <span>Revisé que los archivos sean correctos y que los correos de la agencia y de ambos avales estén bien escritos.</span>
+            </label> : null}
+
+            {!admin ? <div className="mt-5 overflow-hidden rounded-2xl border border-slate-200 bg-white">
               <div className="border-b border-slate-100 px-4 py-4 sm:px-5">
                 <p className="text-[11px] font-bold uppercase tracking-wide text-primary-600">Firma</p>
                 <h4 className="mt-1 text-base font-bold text-slate-900">Datos de quien firma</h4>
@@ -765,23 +827,24 @@ export default function SolicitudIngresoWizard() {
                   <span>Declaro que la información y documentación aportadas son correctas, solicito el ingreso a ACAV y acepto que esta firma manuscrita electrónica se incorpore al expediente digital. También autorizo el tratamiento de los datos para gestionar este trámite.</span>
                 </label>
               </div>
-            </div>
+            </div> : null}
           </section>
         ) : null}
 
         <div className="mt-8 flex flex-col-reverse gap-3 border-t border-slate-100 pt-6 sm:flex-row sm:items-center sm:justify-between">
           {step > 0 ? (
-            <button type="button" disabled={sending} onClick={() => { setStep((current) => Math.max(0, current - 1)); setFormError(''); setErrors({}) }} className="inline-flex h-12 items-center justify-center gap-2 rounded-full border border-slate-200 px-6 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"><FiArrowLeft /> Volver</button>
+            <button type="button" disabled={sending || documentBusy} onClick={() => { setStep((current) => Math.max(0, current - 1)); setFormError(''); setErrors({}) }} className="inline-flex h-12 items-center justify-center gap-2 rounded-full border border-slate-200 px-6 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"><FiArrowLeft /> Volver</button>
           ) : <span className="hidden text-xs text-slate-400 sm:block">Los campos con * son obligatorios.</span>}
+          {admin ? <button type="button" disabled={sending || documentBusy} onClick={() => void saveAndExit()} className="inline-flex h-12 items-center justify-center gap-2 rounded-full border border-primary-100 px-6 text-sm font-bold text-primary-700 disabled:opacity-50"><FiSave /> Guardar y salir</button> : null}
           {step < STEPS.length - 1 ? (
-            <button type="button" onClick={() => void nextStep()} className="inline-flex h-12 items-center justify-center gap-2 rounded-full bg-accent-500 px-7 text-sm font-bold text-white shadow-[0_12px_28px_rgba(249,73,16,0.25)] transition hover:-translate-y-0.5 hover:bg-accent-600">Guardar y continuar <FiArrowRight /></button>
-          ) : (
+            <button type="button" disabled={sending || documentBusy} onClick={() => void nextStep()} className="inline-flex h-12 items-center justify-center gap-2 rounded-full bg-accent-500 px-7 text-sm font-bold text-white shadow-[0_12px_28px_rgba(249,73,16,0.25)] transition hover:-translate-y-0.5 hover:bg-accent-600 disabled:opacity-50">Guardar y continuar <FiArrowRight /></button>
+          ) : !admin ? (
             <button type="button" onClick={() => void sendApplication()} disabled={sending} className="inline-flex h-12 items-center justify-center gap-2 rounded-full bg-accent-500 px-7 text-sm font-bold text-white shadow-[0_12px_28px_rgba(249,73,16,0.25)] transition hover:-translate-y-0.5 hover:bg-accent-600 disabled:cursor-wait disabled:opacity-60">
               {sending ? <><FiLoader className="animate-spin" /> Validando y enviando…</> : <><FiSend /> Enviar solicitud</>}
             </button>
-          )}
+          ) : null}
         </div>
-        {step === 4 ? <p className="mt-3 text-center text-xs text-slate-400">Al enviar se inicia el circuito de firmas: solicitante → Aval 1 → Aval 2.</p> : null}
+        {step === 4 && !admin ? <p className="mt-3 text-center text-xs text-slate-400">Al enviar se inicia el circuito de firmas: solicitante → Aval 1 → Aval 2.</p> : null}
       </div>
     </div>
   )

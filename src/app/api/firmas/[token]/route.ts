@@ -54,10 +54,11 @@ export async function POST(request: Request, { params }: Params) {
       } catch (error) {
         console.error('[resend-aval-2]', error)
       }
-      await guardarNotificacion(result.solicitud.id, 'aval2', sent).catch((error) => console.error('[save-notification-aval2]', error))
+      await guardarNotificacion(result.solicitud.id, 'aval2', sent, result.next.token).catch((error) => console.error('[save-notification-aval2]', error))
       let solicitanteNotificado = false
       try {
         await enviarResumenSolicitante({
+          solicitudId: result.solicitud.id,
           email: result.solicitud.datos.email,
           numero: result.solicitud.numero,
           agencia: result.solicitud.datos.razonSocial,

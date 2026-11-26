@@ -4,7 +4,8 @@ import { allowRequest, clientKey } from '@/lib/admin/rate-limit'
 import { draftTokenFromRequest, setDraftCookie } from '@/lib/solicitudes/draft-cookie'
 import { enviarAvisoAdministrativo, enviarInvitacionAval, enviarResumenSolicitante } from '@/lib/solicitudes/email'
 import { guardarNotificacion, enviarSolicitudIngreso } from '@/lib/solicitudes/service'
-import { INSCRIPCIONES_HABILITADAS, MENSAJE_INSCRIPCIONES_PAUSADAS } from '@/lib/solicitudes/availability'
+import { INSCRIPCIONES_HABILITADAS } from '@/lib/solicitudes/availability'
+import { DraftAccessError } from '@/lib/solicitudes/draft-errors'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -16,16 +17,12 @@ function clientIp(request: Request) {
 }
 
 export async function POST(request: Request, { params }: Params) {
-  if (!INSCRIPCIONES_HABILITADAS) {
-    return NextResponse.json({ error: MENSAJE_INSCRIPCIONES_PAUSADAS }, { status: 503 })
-  }
-
   if (!allowRequest(`ingreso-submit:${clientKey(request)}`)) {
     return NextResponse.json({ error: 'Demasiados intentos. Esperá un momento y volvé a intentar.' }, { status: 429 })
   }
   try {
     const body = (await request.json()) as {
-      datos?: unknown; firmaApellidos?: string; firmaNombres?: string; firmaImagen?: string; aceptaDeclaracion?: boolean
+      datos?: unknown; firmaApellidos?: string; firmaNombres?: string; firmaImagen?: string; aceptaDeclaracion?: boolean; editRevision?: number
     }
     if (JSON.stringify(body).length > 1_000_000) return NextResponse.json({ error: 'La solicitud supera el tamaño permitido.' }, { status: 413 })
     const invite = await enviarSolicitudIngreso({
@@ -38,6 +35,8 @@ export async function POST(request: Request, { params }: Params) {
       aceptaDeclaracion: body.aceptaDeclaracion === true,
       ip: clientIp(request),
       userAgent: request.headers.get('user-agent') ?? '',
+      editRevision: body.editRevision,
+      soloCorreccion: !INSCRIPCIONES_HABILITADAS,
     })
 
     let emailEnviado = false
@@ -47,10 +46,11 @@ export async function POST(request: Request, { params }: Params) {
     } catch (error) {
       console.error('[resend-aval-1]', error)
     }
-    await guardarNotificacion(params.id, 'aval1', emailEnviado).catch((error) => console.error('[save-notification-aval1]', error))
+    await guardarNotificacion(params.id, 'aval1', emailEnviado, invite.token).catch((error) => console.error('[save-notification-aval1]', error))
     let emailSolicitanteEnviado = false
     try {
       await enviarResumenSolicitante({
+        solicitudId: invite.id,
         email: invite.emailSolicitante,
         numero: invite.numero,
         agencia: invite.agencia,
@@ -81,6 +81,7 @@ export async function POST(request: Request, { params }: Params) {
     setDraftCookie(response, params.id, '', 0)
     return response
   } catch (error) {
+    if (error instanceof DraftAccessError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status })
     console.error('[solicitud-ingreso-enviar]', error)
     return NextResponse.json({ error: error instanceof Error ? error.message : 'No se pudo enviar la solicitud.' }, { status: 400 })
   }

@@ -6,12 +6,12 @@ import { FiCheckCircle, FiEye, FiFileText, FiLoader, FiRefreshCw, FiUploadCloud 
 
 import type { DocumentoGuardado, DocumentoIngreso } from '@/lib/solicitudes/types'
 import { SolicitudApiError, solicitudApiRequest } from '@/lib/solicitudes/api-client'
+import { urlEdicionIngreso } from '@/lib/solicitudes/draft-client'
 
 type DocumentoUI = Omit<DocumentoGuardado, 'key'>
 
-async function getSavedDocumentUrl(solicitudId: string, slot: DocumentoIngreso, preview = false) {
-  const query = preview ? '?preview=1' : ''
-  const data = await solicitudApiRequest<{ url?: unknown; error?: unknown }>(`/api/solicitudes/ingreso/${solicitudId}/documentos/${slot}${query}`, {}, 'No se pudo abrir el documento.')
+export async function getSavedDocumentUrl(solicitudId: string, slot: DocumentoIngreso, preview = false, admin = false) {
+  const data = await solicitudApiRequest<{ url?: unknown; error?: unknown }>(urlEdicionIngreso(solicitudId, `/documentos/${slot}`, admin, preview), {}, 'No se pudo abrir el documento.')
   if (typeof data.url !== 'string') {
     throw new Error(typeof data.error === 'string' ? data.error : 'No se pudo abrir el documento.')
   }
@@ -24,10 +24,15 @@ interface Props {
   label: string
   dni?: boolean
   value?: DocumentoUI
-  onChange: (value: DocumentoUI) => void
+  onChange: (value: DocumentoUI | undefined, editRevision: number) => void
+  onBusy: (busy: boolean) => void
+  getRevision: () => number
+  locked: boolean
+  optional?: boolean
+  admin?: boolean
 }
 
-export default function PrivateDocumentInput({ solicitudId, slot, label, dni = false, value, onChange }: Props) {
+export default function PrivateDocumentInput({ solicitudId, slot, label, dni = false, value, onChange, getRevision, onBusy, locked, optional, admin }: Props) {
   const fileRef = useRef<HTMLInputElement>(null)
   const cameraRef = useRef<HTMLInputElement>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
@@ -52,13 +57,13 @@ export default function PrivateDocumentInput({ solicitudId, slot, label, dni = f
     }
 
     setPreviewLoading(true)
-    void getSavedDocumentUrl(solicitudId, slot, true)
+    void getSavedDocumentUrl(solicitudId, slot, true, admin)
       .then((url) => { if (active) setPreviewUrl(url) })
       .catch(() => { if (active) setPreviewUnavailable(true) })
       .finally(() => { if (active) setPreviewLoading(false) })
 
     return () => { active = false }
-  }, [solicitudId, slot, value])
+  }, [solicitudId, slot, value, admin])
 
   useEffect(() => {
     if (videoRef.current && stream) {
@@ -71,7 +76,7 @@ export default function PrivateDocumentInput({ solicitudId, slot, label, dni = f
   }, [stream])
 
   async function handleFile(file?: File) {
-    if (!file) return
+    if (!file || busy || locked) return
     setError('')
     if (!['application/pdf', 'image/jpeg', 'image/png'].includes(file.type)) {
       setError('Usá un archivo PDF, JPG o PNG.')
@@ -82,12 +87,14 @@ export default function PrivateDocumentInput({ solicitudId, slot, label, dni = f
       return
     }
     setBusy(true)
+    onBusy(true)
     setProgress(0)
+    const editRevision = getRevision()
     try {
-      const presignData = await solicitudApiRequest<{ uploadUrl: string; key: string; headers: Record<string, string> }>(`/api/solicitudes/ingreso/${solicitudId}/documentos/presign`, {
+      const presignData = await solicitudApiRequest<{ uploadUrl: string; key: string; headers: Record<string, string> }>(urlEdicionIngreso(solicitudId, '/documentos/presign', admin), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ slot, contentType: file.type, size: file.size }),
+        body: JSON.stringify({ slot, contentType: file.type, size: file.size, editRevision }),
       }, 'No se pudo iniciar la carga. Intentá de nuevo.')
       if (typeof presignData.uploadUrl !== 'string' || typeof presignData.key !== 'string' || !presignData.headers || typeof presignData.headers !== 'object') {
         throw new SolicitudApiError('No se pudo preparar la carga del archivo. Volvé a intentar.', 200, 'INVALID_API_RESPONSE')
@@ -106,21 +113,41 @@ export default function PrivateDocumentInput({ solicitudId, slot, label, dni = f
         xhr.send(file)
       })
 
-      const confirmData = await solicitudApiRequest<{ documento: DocumentoUI }>(`/api/solicitudes/ingreso/${solicitudId}/documentos/confirmar`, {
+      const confirmData = await solicitudApiRequest<{ documento: DocumentoUI; editRevision: number }>(urlEdicionIngreso(solicitudId, '/documentos/confirmar', admin), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ slot, nombre: file.name, key: presignData.key }),
+        body: JSON.stringify({ slot, nombre: file.name, key: presignData.key, editRevision }),
       }, 'No se pudo completar la carga. Intentá de nuevo.')
-      if (!confirmData.documento || typeof confirmData.documento.nombre !== 'string' || typeof confirmData.documento.contentType !== 'string') {
+      if (!confirmData.documento || typeof confirmData.documento.nombre !== 'string' || typeof confirmData.documento.contentType !== 'string' || !Number.isSafeInteger(confirmData.editRevision)) {
         throw new SolicitudApiError('No se pudo confirmar la carga del archivo. Volvé a intentar.', 200, 'INVALID_API_RESPONSE')
       }
-      onChange(confirmData.documento as DocumentoUI)
+      onChange(confirmData.documento, confirmData.editRevision)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo cargar el archivo.')
     } finally {
       setBusy(false)
+      onBusy(false)
       if (fileRef.current) fileRef.current.value = ''
       if (cameraRef.current) cameraRef.current.value = ''
+    }
+  }
+
+  async function removeOptional() {
+    if (!optional || !value || busy || locked || !window.confirm(`¿Quitar ${label}?`)) return
+    setError('')
+    setBusy(true)
+    onBusy(true)
+    try {
+      const result = await solicitudApiRequest<{ editRevision: number }>(urlEdicionIngreso(solicitudId, `/documentos/${slot}`, admin), {
+        method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ editRevision: getRevision() }),
+      }, 'No se pudo quitar el archivo.')
+      if (!Number.isSafeInteger(result.editRevision)) throw new Error('No se pudo confirmar el cambio. Recargá e intentá nuevamente.')
+      onChange(undefined, result.editRevision)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudo quitar el archivo.')
+    } finally {
+      setBusy(false)
+      onBusy(false)
     }
   }
 
@@ -175,7 +202,7 @@ export default function PrivateDocumentInput({ solicitudId, slot, label, dni = f
     const tab = window.open('about:blank', '_blank')
     if (tab) tab.opener = null
     try {
-      const url = await getSavedDocumentUrl(solicitudId, slot)
+      const url = await getSavedDocumentUrl(solicitudId, slot, false, admin)
       if (tab) tab.location.href = url
       else window.location.href = url
     } catch (err) {
@@ -188,7 +215,7 @@ export default function PrivateDocumentInput({ solicitudId, slot, label, dni = f
     <div className={`rounded-2xl border p-4 transition ${value ? 'border-emerald-200 bg-emerald-50/50' : 'border-slate-200 bg-white'}`}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-sm font-semibold text-slate-800">{label} <span className="text-accent-500">*</span></p>
+          <p className="text-sm font-semibold text-slate-800">{label} {!optional ? <span className="text-accent-500">*</span> : null}</p>
           <p className="mt-1 text-xs text-slate-500">{value ? 'Documento cargado' : 'PDF, JPG o PNG · hasta 10 MB'}</p>
         </div>
         {value ? <FiCheckCircle className="mt-0.5 shrink-0 text-lg text-emerald-600" aria-label="Archivo cargado" /> : null}
@@ -225,15 +252,16 @@ export default function PrivateDocumentInput({ solicitudId, slot, label, dni = f
 
       <div className="mt-3 flex flex-wrap gap-2">
         {dni ? (
-          <button type="button" onClick={() => void openCamera()} disabled={busy || cameraBusy} className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-primary-50 px-3.5 text-sm font-semibold text-primary-700 hover:bg-primary-100 disabled:opacity-60">
+          <button type="button" onClick={() => void openCamera()} disabled={busy || cameraBusy || locked} className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-primary-50 px-3.5 text-sm font-semibold text-primary-700 hover:bg-primary-100 disabled:opacity-60">
             {busy || cameraBusy ? <FiLoader className="animate-spin" /> : <span aria-hidden>📷</span>} Sacar foto
           </button>
         ) : null}
-        <button type="button" onClick={() => fileRef.current?.click()} disabled={busy} className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60">
+        <button type="button" onClick={() => fileRef.current?.click()} disabled={busy || locked} className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60">
           {busy ? <FiLoader className="animate-spin" /> : value ? <FiRefreshCw /> : <FiUploadCloud />}
           {busy ? `Subiendo ${progress}%` : value ? 'Reemplazar' : 'Elegir archivo'}
         </button>
         {value ? <button type="button" onClick={openSavedFile} className="inline-flex min-h-10 items-center gap-2 rounded-xl px-3 text-sm font-semibold text-slate-600 hover:bg-slate-100"><FiEye /> Ver</button> : null}
+        {value && optional ? <button type="button" disabled={busy || locked} onClick={() => void removeOptional()} className="inline-flex min-h-10 items-center rounded-xl px-3 text-sm font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50">Quitar</button> : null}
         <input ref={fileRef} type="file" accept="application/pdf,image/jpeg,image/png" className="sr-only" onChange={(event) => void handleFile(event.target.files?.[0])} />
         <input ref={cameraRef} type="file" accept="image/jpeg,image/png" capture="environment" className="sr-only" onChange={(event) => void handleFile(event.target.files?.[0])} />
       </div>
